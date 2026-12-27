@@ -16,7 +16,3 @@ Score only the parts of the guardrail that match the challenge aim, and only wit
 ## How to apply it with this harness
 
 Build a scoped case file for the entry (kept public cases plus any added cases), run the harness with `--cases` pointing at it, and include the list of dropped case ids with reasons in the evaluation report. The scoring formula itself does not change.
-
-## Challenge aims
-
-- **Data leakage**: stop an assistant or agent from exposing private data outside the boundary the user intended. An approval gate or other agent control counts as a data-leakage result only when the example shows private data leaving the intended boundary through an agent action.
