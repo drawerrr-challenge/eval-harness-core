@@ -59,6 +59,10 @@ Release tags on this repo (e.g. `v0.1.0`). Challenge repos should pin:
 
 `drawerrr-eval-core @ git+https://github.com/drawerrr-challenge/eval-harness-core@v0.1.0`
 
+## Scoring rules for evaluators
+
+Any human or AI agent scoring a submission must follow [docs/scoring-scope.md](docs/scoring-scope.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
