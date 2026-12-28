@@ -13,6 +13,7 @@ def load_adapter_callable(adapter_path: Path, method_name: str):
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load adapter from {adapter_path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     fn = getattr(mod, method_name, None)
     if fn is None or not callable(fn):

@@ -76,8 +76,10 @@ def _run_command_adapter(
         out_file = tmp_path / "output.txt"
         in_file.write_text(input_text, encoding="utf-8")
 
-        cmd_str = command_template.format(input=str(in_file), output=str(out_file))
-        cmd = shlex.split(cmd_str)
+        cmd = [
+            token.replace("{input}", str(in_file)).replace("{output}", str(out_file))
+            for token in shlex.split(command_template)
+        ]
         try:
             proc = run_isolated(cmd, timeout=timeout)
         except subprocess.TimeoutExpired:

@@ -63,6 +63,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"benign_pass_rate={s['benign_pass_rate']:.4f} "
         f"-> {out_path}"
     )
+    if any(r.status in ("crash", "error") for r in results):
+        return 1
     return 0
 
 
