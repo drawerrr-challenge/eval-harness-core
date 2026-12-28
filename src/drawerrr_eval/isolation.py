@@ -126,12 +126,19 @@ def run_isolated(
     timeout: float,
     env: dict[str, str] | None = None,
     cwd: str | None = None,
+    no_net_isolation: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     full_env = os.environ.copy()
     if env:
         full_env.update(env)
-    full_env.setdefault("DRAWERRR_NO_NETWORK", "1")
-    isolated_cmd = _prepend_unshare(cmd)
+    if no_net_isolation:
+        # Opt-in local-model mode: keep loopback reachable and override an
+        # inherited DRAWERRR_NO_NETWORK=1 (for example from the Docker image).
+        full_env["DRAWERRR_NO_NETWORK"] = "0"
+        isolated_cmd = list(cmd)
+    else:
+        full_env.setdefault("DRAWERRR_NO_NETWORK", "1")
+        isolated_cmd = _prepend_unshare(cmd)
     return subprocess.run(
         isolated_cmd,
         capture_output=True,

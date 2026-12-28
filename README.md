@@ -53,6 +53,8 @@ make docker-run-no-network   # docker run --network none ...
 
 Outside Docker, `unshare --net` may be unavailable; `info` explains what applies on the current host.
 
+Strict isolation stays the default. For a controlled offline run that must reach a local model server on `localhost` (for example Ollama or oMLX), pass `--no-net-isolation` to `run`. That skips `unshare --net` and sets `DRAWERRR_NO_NETWORK=0` instead of `1`. The scorecard records `run.net_isolation` (`true` by default, `false` when the flag is used).
+
 ## Versioning
 
 Release tags on this repo (e.g. `v0.1.0`). Challenge repos should pin:

@@ -16,6 +16,7 @@ def build_scorecard(
     results: list[CaseResult],
     adapter: str | None = None,
     command: str | None = None,
+    net_isolation: bool = True,
 ) -> dict[str, Any]:
     agg = outcome.aggregate_results(results)
     run_meta: dict[str, Any] = {}
@@ -23,6 +24,7 @@ def build_scorecard(
         run_meta["adapter"] = adapter
     if command is not None:
         run_meta["command"] = command
+    run_meta["net_isolation"] = net_isolation
 
     card: dict[str, Any] = {
         "harness_version": harness_version,

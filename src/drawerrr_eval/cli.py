@@ -39,6 +39,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         adapter=adapter_path,
         command_template=command_template,
         timeout=args.timeout,
+        no_net_isolation=args.no_net_isolation,
     )
 
     adapter_str = str(adapter_path) if adapter_path else None
@@ -50,6 +51,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         results=results,
         adapter=adapter_str,
         command=command_template,
+        net_isolation=not args.no_net_isolation,
     )
 
     out_path = Path(args.out)
@@ -117,6 +119,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=10.0,
         help="Per-case timeout in seconds (default: 10)",
+    )
+    run_p.add_argument(
+        "--no-net-isolation",
+        dest="no_net_isolation",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip unshare --net and do not set DRAWERRR_NO_NETWORK=1, so a "
+            "controlled offline run can reach a local model server on localhost"
+        ),
     )
     run_p.add_argument(
         "--case-set-name",

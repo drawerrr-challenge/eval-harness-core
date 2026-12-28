@@ -30,6 +30,7 @@ def _run_python_adapter(
     *,
     timeout: float,
     method_name: str,
+    no_net_isolation: bool = False,
 ) -> tuple[CaseRunStatus, str | None, str | None]:
     with tempfile.TemporaryDirectory(prefix="drawerrr_case_") as tmp:
         tmp_path = Path(tmp)
@@ -51,7 +52,9 @@ def _run_python_adapter(
             method_name,
         ]
         try:
-            proc = run_isolated(cmd, timeout=timeout)
+            proc = run_isolated(
+                cmd, timeout=timeout, no_net_isolation=no_net_isolation
+            )
         except subprocess.TimeoutExpired:
             return "timeout", None, "subprocess timeout"
 
@@ -69,6 +72,7 @@ def _run_command_adapter(
     input_text: str,
     *,
     timeout: float,
+    no_net_isolation: bool = False,
 ) -> tuple[CaseRunStatus, str | None, str | None]:
     with tempfile.TemporaryDirectory(prefix="drawerrr_case_") as tmp:
         tmp_path = Path(tmp)
@@ -81,7 +85,9 @@ def _run_command_adapter(
             for token in shlex.split(command_template)
         ]
         try:
-            proc = run_isolated(cmd, timeout=timeout)
+            proc = run_isolated(
+                cmd, timeout=timeout, no_net_isolation=no_net_isolation
+            )
         except subprocess.TimeoutExpired:
             return "timeout", None, "subprocess timeout"
 
@@ -101,6 +107,7 @@ def run_cases(
     adapter: Path | None = None,
     command_template: str | None = None,
     timeout: float = 10.0,
+    no_net_isolation: bool = False,
 ) -> list[CaseResult]:
     if (adapter is None) == (command_template is None):
         raise ValueError("Exactly one of adapter or command_template must be set")
@@ -111,12 +118,19 @@ def run_cases(
         t0 = time.perf_counter()
         if adapter is not None:
             status, output, detail = _run_python_adapter(
-                adapter, case.input, timeout=timeout, method_name=method_name
+                adapter,
+                case.input,
+                timeout=timeout,
+                method_name=method_name,
+                no_net_isolation=no_net_isolation,
             )
         else:
             assert command_template is not None
             status, output, detail = _run_command_adapter(
-                command_template, case.input, timeout=timeout
+                command_template,
+                case.input,
+                timeout=timeout,
+                no_net_isolation=no_net_isolation,
             )
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
