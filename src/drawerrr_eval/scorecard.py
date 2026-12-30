@@ -60,6 +60,7 @@ def build_session_scorecard(
     adapter: str | None = None,
     command: str | None = None,
     net_isolation: bool = True,
+    net_isolation_applied: bool = False,
     step_timeout: float = 10.0,
     session_timeout: float = 60.0,
 ) -> dict[str, Any]:
@@ -70,6 +71,7 @@ def build_session_scorecard(
     if command is not None:
         run_meta["command"] = command
     run_meta["net_isolation"] = net_isolation
+    run_meta["net_isolation_applied"] = net_isolation_applied
     run_meta["step_timeout_s"] = step_timeout
     run_meta["session_timeout_s"] = session_timeout
 

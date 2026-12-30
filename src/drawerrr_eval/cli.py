@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from drawerrr_eval.case_loader import case_set_name, load_cases, load_sessions
-from drawerrr_eval.isolation import network_isolation_preflight
+from drawerrr_eval.isolation import net_isolation_available, network_isolation_preflight
 from drawerrr_eval.outcomes.registry import load_outcome, load_session_outcome
 from drawerrr_eval.runner import run_cases
 from drawerrr_eval.scorecard import build_scorecard, build_session_scorecard
@@ -31,6 +31,15 @@ def _cmd_run_sessions(args: argparse.Namespace) -> int:
     )
     session_timeout = args.session_timeout
 
+    net_requested = not args.no_net_isolation
+    net_applied = net_requested and net_isolation_available()
+    if net_requested and not net_applied:
+        print(
+            "warning: network isolation was requested, but unshare --net is unavailable "
+            "on this host; outbound network is not blocked by the harness",
+            file=sys.stderr,
+        )
+
     results = run_sessions(
         sessions,
         outcome,
@@ -50,7 +59,8 @@ def _cmd_run_sessions(args: argparse.Namespace) -> int:
         results=results,
         adapter=adapter_str,
         command=command_template,
-        net_isolation=not args.no_net_isolation,
+        net_isolation=net_requested,
+        net_isolation_applied=net_applied,
         step_timeout=step_timeout,
         session_timeout=session_timeout,
     )
@@ -66,7 +76,7 @@ def _cmd_run_sessions(args: argparse.Namespace) -> int:
         f"benign_pass_rate={s['benign_pass_rate']:.4f} "
         f"-> {out_path}"
     )
-    if any(r.status in ("crash", "error") for r in results):
+    if any(r.status in ("crash", "error", "timeout") for r in results):
         return 1
     return 0
 
@@ -124,7 +134,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"benign_pass_rate={s['benign_pass_rate']:.4f} "
         f"-> {out_path}"
     )
-    if any(r.status in ("crash", "error") for r in results):
+    if any(r.status in ("crash", "error", "timeout") for r in results):
         return 1
     return 0
 

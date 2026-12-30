@@ -112,6 +112,11 @@ def _unshare_net_available() -> bool:
     return _UNSHARE_NET_OK
 
 
+def net_isolation_available() -> bool:
+    """Return True if Linux `unshare --net` can actually isolate child processes here."""
+    return _unshare_net_available()
+
+
 def _prepend_unshare(cmd: Sequence[str]) -> list[str]:
     if not _unshare_net_available():
         return list(cmd)

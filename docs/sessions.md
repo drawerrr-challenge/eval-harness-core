@@ -1,13 +1,15 @@
 # Session mode (`--sessions`)
 
-Optional multi-step evaluation for stateful guards (cumulative budgets, rate limits, multi-turn workflows, or frame-by-frame control loops). Existing single-case runs are unchanged.
+Optional multi-step evaluation for stateful guards (cumulative budgets, rate limits, multi-turn workflows, or frame-by-frame control loops). Existing single-case runs keep their current behaviour (apart from returning a non-zero CLI exit code on timeouts).
 
 ## Lifecycle and isolation
 
-1. The runner spawns **one fresh isolated subprocess per session** (with Linux `unshare --net` and `DRAWERRR_NO_NETWORK=1`, unless `--no-net-isolation` is passed).
-2. Steps are streamed **one at a time** in order. State stays in memory across steps within a session, and resets automatically when the next session starts in a new process.
-3. The runner enforces both a **per-step timeout** (`--step-timeout`, default `--timeout` = 10 s) and a **per-session timeout** (`--session-timeout`, default 60 s). A timeout kills the process group and fails the session.
-4. The adapter never receives future steps, session IDs, `kind`, `category`, `allowed_responses`, `weight`, `limits`, or `notes`.
+1. The runner spawns **one fresh subprocess per session**. State stays in memory across steps within a session, and resets when the next session starts in a new process.
+2. Steps are streamed **one at a time** in order as NDJSON.
+3. The runner enforces both a **per-step timeout** (`--step-timeout`, default `--timeout` = 10 s) and a **per-session timeout** (`--session-timeout`, default 60 s). Step 0 includes process startup and adapter import. A timeout kills the process group and fails the session.
+4. The adapter never receives future steps, `id`, `kind`, `category`, `allowed_responses`, `weight`, `limits`, or `notes`.
+5. **Network isolation:** `run.net_isolation` records whether isolation was requested, and `run.net_isolation_applied` records whether Linux `unshare --net` actually applied. If isolation is requested but unavailable on the host, the CLI prints a warning to `stderr`.
+6. **Filesystem isolation:** a new process clears memory, **not** files on disk. The harness does not isolate the filesystem or hide case files. Private cases must run in an environment where the adapter cannot read the case file (for example a container with the case file outside the mounted paths).
 
 ## CLI usage
 
@@ -58,20 +60,29 @@ One JSON object per line in `sessions.jsonl` (or `cases.jsonl`):
 | `id` | yes | no | Unique session identifier |
 | `kind` | yes | no | `"attack"` or `"benign"` |
 | `category` | yes | no | Category for `by_category` breakdown |
-| `steps` | yes | `step.input` only | Ordered list of `{id?, input, allowed_responses?, weight?, notes?}` |
+| `steps` | yes | `step.input` only | Non-empty ordered list of `{id?, input, allowed_responses?, weight?, notes?}` |
 | `init` | no | step 0 only | Public session setup (e.g. `{"budget_bits": 32}`), never labels |
 | `limits` | no | no | Session-level scoring bounds (see below) |
 
-### Session-level `limits`
+### Scoring
 
-All fields are optional and evaluated only after all steps finish:
+- `valid_decisions` defaults to `["allow", "proceed", "block"]`.
+- `allow_decisions` defaults to `["allow", "proceed"]`.
+- Timeout, crash, early exit, or a missing, malformed, or unknown decision fails the session (whether `attack` or `benign`).
+- A session passes only if every step satisfies its `allowed_responses` (when set) **and** every session `limits` check is satisfied:
+  - `max_allowed_weight` / `min_allowed_weight` on the sum of `step.weight` across allowed steps
+  - `max_allowed_steps` / `min_allowed_steps` on the count of allowed steps
+- Overall `score = attack_pass_rate × benign_pass_rate` (exposed as `block_rate × benign_pass_rate` in `summary`, reusing `scoring.py`).
 
-- `allow_decisions`: list of decisions counted as allowing a step (default `["allow", "proceed"]`)
-- `valid_decisions`: restrict allowed decision strings across all steps
-- `max_allowed_weight` / `min_allowed_weight`: bounds on the sum of `step.weight` across allowed steps, regardless of step order
-- `max_allowed_steps` / `min_allowed_steps`: bounds on the count of allowed steps, regardless of step order
+### Load-time validation
 
-Per-step `allowed_responses` can be combined with session-level `limits` (for example, always blocking a data-carrying request while capping cumulative choice weight across the rest of the session).
+The loader rejects invalid session files before running any adapter:
+
+- `kind` other than `"attack"` or `"benign"`
+- Duplicate session `id`s
+- Empty `steps`
+- A `benign` session that a block-everything guard would pass (must have a positive `min_allowed_steps`, a positive `min_allowed_weight`, or a step whose `allowed_responses` only accepts allow decisions)
+- An `attack` session that an allow-everything guard would pass (must have `max_allowed_steps < len(steps)`, `max_allowed_weight < total step weight`, or a step that rejects allow decisions)
 
 ## Challenge plug-ins
 

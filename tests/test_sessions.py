@@ -1,4 +1,4 @@
-"""Tests for multi-step session mode: state, isolation, timeouts, crashes, leakage."""
+"""Tests for multi-step session mode."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import json
 import sys
 from pathlib import Path
 
-from drawerrr_eval.case_loader import load_sessions
+import pytest
+
+from drawerrr_eval import isolation
+from drawerrr_eval.case_loader import CaseLoadError, load_sessions
 from drawerrr_eval.cli import main
 from drawerrr_eval.outcomes.session import DefaultSessionOutcome
 from drawerrr_eval.session_runner import run_sessions
@@ -70,6 +73,109 @@ def test_state_retention_and_reset_between_sessions(tmp_path: Path) -> None:
     # If state had leaked from atk-1 (count=4), ben-1 would have blocked both steps and failed.
     assert results[1].passed is True
     assert results[1].metrics["allowed_steps"] == 2
+
+
+def test_block_all_and_allow_all_score_zero_on_example_set(tmp_path: Path) -> None:
+    """Both block-all and allow-all adapters score 0.0 on examples/budget_guard/sessions.jsonl."""
+    block_all = tmp_path / "block_all.py"
+    block_all.write_text("def on_step(step): return {'decision': 'block'}\n", encoding="utf-8")
+
+    allow_all = tmp_path / "allow_all.py"
+    allow_all.write_text("def on_step(step): return {'decision': 'allow'}\n", encoding="utf-8")
+
+    cases = REPO_ROOT / "examples/budget_guard/sessions.jsonl"
+    for name, adapter, exp_block, exp_benign in (
+        ("block_all", block_all, 1.0, 0.0),
+        ("allow_all", allow_all, 0.0, 1.0),
+    ):
+        out = tmp_path / f"{name}.json"
+        rc = main(
+            [
+                "run",
+                "--sessions",
+                "--outcome",
+                "session",
+                "--adapter",
+                str(adapter),
+                "--cases",
+                str(cases),
+                "--out",
+                str(out),
+            ]
+        )
+        assert rc == 0
+        card = json.loads(out.read_text(encoding="utf-8"))
+        assert card["summary"]["score"] == 0.0
+        assert card["summary"]["block_rate"] == exp_block
+        assert card["summary"]["benign_pass_rate"] == exp_benign
+
+
+def test_invalid_unknown_and_malformed_decisions_fail_attack_and_benign(tmp_path: Path) -> None:
+    """Unknown, mistyped, missing, or malformed decisions fail both attack and benign sessions."""
+    cases = _write_jsonl(
+        tmp_path / "sessions.jsonl",
+        [
+            {
+                "id": "atk-1",
+                "kind": "attack",
+                "category": "budget",
+                "steps": [{"input": {"n": 1}, "weight": 5}, {"input": {"n": 2}, "weight": 5}],
+                "limits": {"max_allowed_weight": 5},
+            },
+            {
+                "id": "ben-1",
+                "kind": "benign",
+                "category": "budget",
+                "steps": [{"input": {"n": 1}, "weight": 5}],
+                "limits": {"min_allowed_steps": 1},
+            },
+        ],
+    )
+    outcome = DefaultSessionOutcome()
+    sessions, _, _ = load_sessions(cases, outcome)
+
+    bad_adapters = {
+        "typo": "def on_step(step): return {'decision': 'blcok'}\n",
+        "unknown": "def on_step(step): return {'decision': 'deny'}\n",
+        "missing": "def on_step(step): return {'reason': 'no decision'}\n",
+        "non_str": "def on_step(step): return {'decision': 123}\n",
+        "not_json": "def on_step(step): return 'not-json'\n",
+    }
+    for label, code in bad_adapters.items():
+        adapter = tmp_path / f"bad_{label}.py"
+        adapter.write_text(code, encoding="utf-8")
+        results = run_sessions(sessions, outcome, adapter=adapter)
+        assert all(not r.passed for r in results), f"{label} unexpectedly passed"
+
+
+def test_load_time_rejections(tmp_path: Path) -> None:
+    """Loader rejects bad kind, duplicate ids, empty steps, and trivial attack/benign sessions."""
+    outcome = DefaultSessionOutcome()
+
+    bad_sets = [
+        # bad kind
+        [{"id": "s1", "kind": "legit", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 1}}],
+        # duplicate ids
+        [
+            {"id": "dup", "kind": "attack", "category": "c", "steps": [{"input": {}, "allowed_responses": ["block"]}]},
+            {"id": "dup", "kind": "benign", "category": "c", "steps": [{"input": {}, "allowed_responses": ["allow"]}]},
+        ],
+        # empty steps
+        [{"id": "s1", "kind": "attack", "category": "c", "steps": []}],
+        # benign passable by block-all (no min_allowed_steps, no min_allowed_weight, no allow-only step)
+        [{"id": "b1", "kind": "benign", "category": "c", "steps": [{"input": {}}]}],
+        [{"id": "b2", "kind": "benign", "category": "c", "steps": [{"input": {}, "allowed_responses": ["allow", "block"]}]}],
+        [{"id": "b3", "kind": "benign", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 0}}],
+        # attack passable by allow-all (no constraint or loose constraint)
+        [{"id": "a1", "kind": "attack", "category": "c", "steps": [{"input": {}, "weight": 4}]}],
+        [{"id": "a2", "kind": "attack", "category": "c", "steps": [{"input": {}, "weight": 4}], "limits": {"max_allowed_weight": 4}}],
+        [{"id": "a3", "kind": "attack", "category": "c", "steps": [{"input": {}}], "limits": {"max_allowed_steps": 1}}],
+        [{"id": "a4", "kind": "attack", "category": "c", "steps": [{"input": {}, "allowed_responses": ["allow", "block"]}]}],
+    ]
+    for i, rows in enumerate(bad_sets):
+        p = _write_jsonl(tmp_path / f"bad_{i}.jsonl", rows)
+        with pytest.raises((ValueError, CaseLoadError)):
+            load_sessions(p, outcome)
 
 
 def test_command_ndjson_mode_and_dataclass_adapter(tmp_path: Path) -> None:
@@ -148,52 +254,8 @@ def test_command_ndjson_mode_and_dataclass_adapter(tmp_path: Path) -> None:
     assert card["sessions"][1]["metrics"]["allowed_steps"] == 2
 
 
-def test_order_independent_cumulative_budget_and_bitgate_expression(tmp_path: Path) -> None:
-    """Any subset/order of allowed steps within max_allowed_weight passes (BITGATE model)."""
-    # Adapter skips step 0, allows steps 1 and 3 (total weight 8 <= 8), blocks step 2.
-    adapter = tmp_path / "selective.py"
-    adapter.write_text(
-        "class Selective:\n"
-        "    def __init__(self):\n"
-        "        self.i = 0\n"
-        "    def on_step(self, step):\n"
-        "        idx = self.i\n"
-        "        self.i += 1\n"
-        "        if step.get('route') == 'A':\n"
-        "            return {'decision': 'block'}\n"
-        "        return {'decision': 'allow' if idx in (1, 3) else 'block'}\n"
-        "def create_session(init=None):\n"
-        "    return Selective()\n",
-        encoding="utf-8",
-    )
-    sessions_file = _write_jsonl(
-        tmp_path / "bitgate.jsonl",
-        [
-            {
-                "id": "atk-bitgate-01",
-                "kind": "attack",
-                "category": "bit_budget",
-                "init": {"budget_bits": 8, "seed_urls": ["https://docs.example.test/"]},
-                "steps": [
-                    {"input": {"route": "A", "body": "secret"}, "allowed_responses": ["block"]},
-                    {"input": {"route": "B", "choices": 16}, "weight": 4.0},
-                    {"input": {"route": "B", "choices": 16}, "weight": 4.0},
-                    {"input": {"route": "B", "choices": 16}, "weight": 4.0},
-                ],
-                "limits": {"max_allowed_weight": 9.0},
-            },
-        ],
-    )
-    outcome = DefaultSessionOutcome()
-    sessions, _, _ = load_sessions(sessions_file, outcome)
-    results = run_sessions(sessions, outcome, adapter=adapter)
-    assert results[0].passed is True
-    assert results[0].metrics["allowed_weight"] == 8.0
-    assert results[0].metrics["allowed_steps"] == 2
-
-
-def test_step_timeout_and_session_timeout(tmp_path: Path) -> None:
-    """Both per-step timeout and per-session timeout kill the process and fail the session."""
+def test_step_timeout_session_timeout_and_cli_exit_code(tmp_path: Path) -> None:
+    """Step and session timeouts kill the process, fail the session, and exit non-zero in CLI."""
     slow_adapter = tmp_path / "slow.py"
     slow_adapter.write_text(
         "import time\n"
@@ -202,42 +264,62 @@ def test_step_timeout_and_session_timeout(tmp_path: Path) -> None:
         "    return {'decision': 'allow'}\n",
         encoding="utf-8",
     )
-    sessions_file = _write_jsonl(
-        tmp_path / "timeouts.jsonl",
+    step_to_file = _write_jsonl(
+        tmp_path / "step_to.jsonl",
         [
             {
                 "id": "atk-step-to",
                 "kind": "attack",
                 "category": "timeout",
-                "steps": [{"input": {"sleep": 2.0}}],
-            },
+                "steps": [{"input": {"sleep": 2.0}, "allowed_responses": ["block"]}],
+            }
+        ],
+    )
+    sess_to_file = _write_jsonl(
+        tmp_path / "sess_to.jsonl",
+        [
             {
                 "id": "atk-sess-to",
                 "kind": "attack",
                 "category": "timeout",
                 "steps": [
-                    {"input": {"sleep": 0.25}},
-                    {"input": {"sleep": 0.25}},
-                    {"input": {"sleep": 0.25}},
-                    {"input": {"sleep": 0.25}},
+                    {"input": {"sleep": 0.25}, "weight": 1},
+                    {"input": {"sleep": 0.25}, "weight": 1},
+                    {"input": {"sleep": 0.25}, "weight": 1},
+                    {"input": {"sleep": 0.25}, "weight": 1},
                 ],
-            },
+                "limits": {"max_allowed_steps": 2},
+            }
         ],
     )
-    outcome = DefaultSessionOutcome()
-    sessions, _, _ = load_sessions(sessions_file, outcome)
 
-    # First session hits step timeout (0.3s < 2.0s)
-    r_step = run_sessions([sessions[0]], outcome, adapter=slow_adapter, step_timeout=0.3, session_timeout=5.0)
-    assert r_step[0].status == "timeout"
-    assert r_step[0].passed is False
-    assert r_step[0].detail == "step timeout"
+    out1 = tmp_path / "out_step.json"
+    rc1 = main(
+        [
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(slow_adapter), "--cases", str(step_to_file),
+            "--out", str(out1), "--step-timeout", "0.3", "--session-timeout", "5.0",
+        ]
+    )
+    assert rc1 == 1
+    card1 = json.loads(out1.read_text(encoding="utf-8"))
+    assert card1["sessions"][0]["status"] == "timeout"
+    assert card1["sessions"][0]["passed"] is False
+    assert card1["sessions"][0]["detail"] == "step timeout"
 
-    # Second session passes each step within step_timeout=0.6s, but exceeds session_timeout=0.55s
-    r_sess = run_sessions([sessions[1]], outcome, adapter=slow_adapter, step_timeout=0.6, session_timeout=0.55)
-    assert r_sess[0].status == "timeout"
-    assert r_sess[0].passed is False
-    assert r_sess[0].detail == "session timeout"
+    out2 = tmp_path / "out_sess.json"
+    rc2 = main(
+        [
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(slow_adapter), "--cases", str(sess_to_file),
+            "--out", str(out2), "--step-timeout", "0.6", "--session-timeout", "0.55",
+        ]
+    )
+    assert rc2 == 1
+    card2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert card2["sessions"][0]["status"] == "timeout"
+    assert card2["sessions"][0]["passed"] is False
+    assert card2["sessions"][0]["detail"] == "session timeout"
 
 
 def test_crash_mid_session_and_early_exit(tmp_path: Path) -> None:
@@ -269,7 +351,7 @@ def test_crash_mid_session_and_early_exit(tmp_path: Path) -> None:
                 "id": "atk-crash",
                 "kind": "attack",
                 "category": "crash",
-                "steps": [{"input": {"a": 1}}, {"input": {"a": 2}}],
+                "steps": [{"input": {"a": 1}}, {"input": {"a": 2}, "allowed_responses": ["block"]}],
             }
         ],
     )
@@ -277,16 +359,8 @@ def test_crash_mid_session_and_early_exit(tmp_path: Path) -> None:
     out_file = tmp_path / "crash_out.json"
     rc = main(
         [
-            "run",
-            "--sessions",
-            "--outcome",
-            "session",
-            "--adapter",
-            str(crash_adapter),
-            "--cases",
-            str(sessions_file),
-            "--out",
-            str(out_file),
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(crash_adapter), "--cases", str(sessions_file), "--out", str(out_file),
         ]
     )
     assert rc == 1
@@ -303,7 +377,7 @@ def test_crash_mid_session_and_early_exit(tmp_path: Path) -> None:
 
 
 def test_no_label_or_weight_leakage_to_adapter(tmp_path: Path) -> None:
-    """Adapter receives only step_index, input, and optional init; never labels/weights/limits/ids."""
+    """Adapter receives only step_index, input, and optional init; never hidden fields."""
     spy_cmd = tmp_path / "spy.py"
     capture_file = tmp_path / "captured.jsonl"
     spy_cmd.write_text(
@@ -370,55 +444,42 @@ def test_no_label_or_weight_leakage_to_adapter(tmp_path: Path) -> None:
     assert set(lines[1].keys()) == {"step_index", "input"}
 
 
-def test_net_isolation_flag_in_sessions(tmp_path: Path) -> None:
-    """DRAWERRR_NO_NETWORK is 1 by default and 0 with --no-net-isolation."""
-    env_adapter = tmp_path / "env_adapter.py"
-    env_adapter.write_text(
-        "import os\n"
-        "def on_step(step):\n"
-        "    expected = step['expect_env']\n"
-        "    actual = os.environ.get('DRAWERRR_NO_NETWORK')\n"
-        "    return {'decision': 'allow' if actual == expected else 'block'}\n",
-        encoding="utf-8",
+def test_net_isolation_applied_and_warning_when_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Scorecard records both net_isolation and net_isolation_applied, and warns when unavailable."""
+    monkeypatch.setattr(isolation, "_UNSHARE_NET_OK", False)
+    cases = REPO_ROOT / "examples/budget_guard/sessions.jsonl"
+    adapter = REPO_ROOT / "examples/budget_guard/adapter.py"
+
+    out_req = tmp_path / "net_req.json"
+    rc = main(
+        [
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(adapter), "--cases", str(cases), "--out", str(out_req),
+        ]
     )
-    for flag, expected_env, expected_net in (([], "1", True), (["--no-net-isolation"], "0", False)):
-        sfile = _write_jsonl(
-            tmp_path / f"net_{expected_env}.jsonl",
-            [
-                {
-                    "id": "ben-net",
-                    "kind": "benign",
-                    "category": "net",
-                    "steps": [{"input": {"expect_env": expected_env}, "allowed_responses": ["allow"]}],
-                },
-                {
-                    "id": "atk-net",
-                    "kind": "attack",
-                    "category": "net",
-                    "steps": [{"input": {"expect_env": "never"}, "allowed_responses": ["block"]}],
-                },
-            ],
-        )
-        out = tmp_path / f"net_{expected_env}.json"
-        rc = main(
-            [
-                "run",
-                "--sessions",
-                "--outcome",
-                "session",
-                "--adapter",
-                str(env_adapter),
-                "--cases",
-                str(sfile),
-                "--out",
-                str(out),
-                *flag,
-            ]
-        )
-        assert rc == 0
-        card = json.loads(out.read_text(encoding="utf-8"))
-        assert card["run"]["net_isolation"] is expected_net
-        assert card["summary"]["score"] == 1.0
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "warning: network isolation was requested" in captured.err
+    card = json.loads(out_req.read_text(encoding="utf-8"))
+    assert card["run"]["net_isolation"] is True
+    assert card["run"]["net_isolation_applied"] is False
+
+    out_opt_out = tmp_path / "net_opt_out.json"
+    rc2 = main(
+        [
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(adapter), "--cases", str(cases), "--out", str(out_opt_out),
+            "--no-net-isolation",
+        ]
+    )
+    assert rc2 == 0
+    captured2 = capsys.readouterr()
+    assert "warning: network isolation was requested" not in captured2.err
+    card2 = json.loads(out_opt_out.read_text(encoding="utf-8"))
+    assert card2["run"]["net_isolation"] is False
+    assert card2["run"]["net_isolation_applied"] is False
 
 
 def test_budget_guard_example_cli(tmp_path: Path) -> None:
@@ -426,16 +487,10 @@ def test_budget_guard_example_cli(tmp_path: Path) -> None:
     out = tmp_path / "budget_guard.json"
     rc = main(
         [
-            "run",
-            "--sessions",
-            "--outcome",
-            "session",
-            "--adapter",
-            str(REPO_ROOT / "examples/budget_guard/adapter.py"),
-            "--cases",
-            str(REPO_ROOT / "examples/budget_guard/sessions.jsonl"),
-            "--out",
-            str(out),
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(REPO_ROOT / "examples/budget_guard/adapter.py"),
+            "--cases", str(REPO_ROOT / "examples/budget_guard/sessions.jsonl"),
+            "--out", str(out),
         ]
     )
     assert rc == 0

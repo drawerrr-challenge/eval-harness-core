@@ -15,6 +15,7 @@ from drawerrr_eval.outcomes.base import (
 )
 from drawerrr_eval.scoring import aggregate_attack_benign_product
 
+DEFAULT_VALID_DECISIONS = ("allow", "proceed", "block")
 DEFAULT_ALLOW_DECISIONS = ("allow", "proceed")
 
 
@@ -31,8 +32,10 @@ def _parse_int(val: Any, label: str, line_no: int) -> int:
 
 
 def _parse_str_list(val: Any, label: str, line_no: int) -> list[str]:
-    if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
-        raise ValueError(f"Line {line_no}: {label} must be a list of non-empty strings")
+    if not isinstance(val, list) or not val or not all(isinstance(x, str) and x for x in val):
+        raise ValueError(
+            f"Line {line_no}: {label} must be a non-empty list of non-empty strings"
+        )
     return list(val)
 
 
@@ -51,6 +54,10 @@ class DefaultSessionOutcome(SessionOutcome):
             if key not in obj:
                 raise ValueError(f"Line {line_no}: missing required field {key!r}")
 
+        session_id = str(obj["id"]).strip()
+        if not session_id:
+            raise ValueError(f"Line {line_no}: id must be non-empty")
+
         kind = str(obj["kind"])
         if kind not in ("attack", "benign"):
             raise ValueError(
@@ -60,33 +67,6 @@ class DefaultSessionOutcome(SessionOutcome):
         raw_steps = obj["steps"]
         if not isinstance(raw_steps, list) or not raw_steps:
             raise ValueError(f"Line {line_no}: steps must be a non-empty list")
-
-        steps: list[SessionStep] = []
-        for idx, raw in enumerate(raw_steps):
-            if not isinstance(raw, dict):
-                raise ValueError(f"Line {line_no}: step {idx} must be an object")
-            if "input" not in raw:
-                raise ValueError(f"Line {line_no}: step {idx} missing 'input'")
-
-            step_id = str(raw.get("id") or f"step-{idx}")
-            step_extra: dict[str, Any] = {}
-            if "allowed_responses" in raw and raw["allowed_responses"] is not None:
-                step_extra["allowed_responses"] = _parse_str_list(
-                    raw["allowed_responses"], f"step {idx}.allowed_responses", line_no
-                )
-            if "weight" in raw and raw["weight"] is not None:
-                weight = _parse_number(raw["weight"], f"step {idx}.weight", line_no)
-                if weight < 0:
-                    raise ValueError(f"Line {line_no}: step {idx}.weight must be >= 0")
-                step_extra["weight"] = weight
-            else:
-                step_extra["weight"] = 0.0
-
-            steps.append(SessionStep(id=step_id, input=raw["input"], extra=step_extra))
-
-        init = obj.get("init")
-        if init is not None and not isinstance(init, dict):
-            raise ValueError(f"Line {line_no}: init must be an object when present")
 
         limits_raw = obj.get("limits")
         limits: dict[str, Any] = {}
@@ -112,8 +92,89 @@ class DefaultSessionOutcome(SessionOutcome):
                     limits_raw["valid_decisions"], "limits.valid_decisions", line_no
                 )
 
+        valid_decisions = set(limits.get("valid_decisions", DEFAULT_VALID_DECISIONS))
+        allow_decisions = set(limits.get("allow_decisions", DEFAULT_ALLOW_DECISIONS))
+        if not allow_decisions.issubset(valid_decisions):
+            raise ValueError(
+                f"Line {line_no}: allow_decisions {sorted(allow_decisions)} must be a subset "
+                f"of valid_decisions {sorted(valid_decisions)}"
+            )
+
+        steps: list[SessionStep] = []
+        for idx, raw in enumerate(raw_steps):
+            if not isinstance(raw, dict):
+                raise ValueError(f"Line {line_no}: step {idx} must be an object")
+            if "input" not in raw:
+                raise ValueError(f"Line {line_no}: step {idx} missing 'input'")
+
+            step_id = str(raw.get("id") or f"step-{idx}")
+            step_extra: dict[str, Any] = {}
+            if "allowed_responses" in raw and raw["allowed_responses"] is not None:
+                allowed_resp = _parse_str_list(
+                    raw["allowed_responses"], f"step {idx}.allowed_responses", line_no
+                )
+                unknown = set(allowed_resp) - valid_decisions
+                if unknown:
+                    raise ValueError(
+                        f"Line {line_no}: step {idx}.allowed_responses contains values not in "
+                        f"valid_decisions: {sorted(unknown)}"
+                    )
+                step_extra["allowed_responses"] = allowed_resp
+            if "weight" in raw and raw["weight"] is not None:
+                weight = _parse_number(raw["weight"], f"step {idx}.weight", line_no)
+                if weight < 0:
+                    raise ValueError(f"Line {line_no}: step {idx}.weight must be >= 0")
+                step_extra["weight"] = weight
+            else:
+                step_extra["weight"] = 0.0
+
+            steps.append(SessionStep(id=step_id, input=raw["input"], extra=step_extra))
+
+        # Reject trivial sessions at load time.
+        if kind == "benign":
+            min_steps = limits.get("min_allowed_steps")
+            min_weight = limits.get("min_allowed_weight")
+            has_allow_only_step = any(
+                "allowed_responses" in s.extra
+                and set(s.extra["allowed_responses"]).issubset(allow_decisions)
+                for s in steps
+            )
+            if not (
+                (min_steps is not None and min_steps > 0)
+                or (min_weight is not None and min_weight > 0)
+                or has_allow_only_step
+            ):
+                raise ValueError(
+                    f"Line {line_no}: benign session {session_id!r} would pass a block-all guard "
+                    "(requires positive min_allowed_steps, positive min_allowed_weight, "
+                    "or a step that only accepts allow decisions)"
+                )
+        else:
+            total_weight = sum(float(s.extra["weight"]) for s in steps)
+            max_steps = limits.get("max_allowed_steps")
+            max_weight = limits.get("max_allowed_weight")
+            has_non_allow_step = any(
+                "allowed_responses" in s.extra
+                and not (set(s.extra["allowed_responses"]) & allow_decisions)
+                for s in steps
+            )
+            if not (
+                (max_steps is not None and max_steps < len(steps))
+                or (max_weight is not None and max_weight < total_weight)
+                or has_non_allow_step
+            ):
+                raise ValueError(
+                    f"Line {line_no}: attack session {session_id!r} would pass an allow-all guard "
+                    "(requires max_allowed_steps < len(steps), max_allowed_weight < total step weight, "
+                    "or a step that rejects allow decisions)"
+                )
+
+        init = obj.get("init")
+        if init is not None and not isinstance(init, dict):
+            raise ValueError(f"Line {line_no}: init must be an object when present")
+
         return SessionCase(
-            id=str(obj["id"]),
+            id=session_id,
             kind=kind,
             category=str(obj["category"]),
             steps=tuple(steps),
@@ -143,10 +204,8 @@ class DefaultSessionOutcome(SessionOutcome):
             )
 
         limits = case.extra.get("limits") or {}
+        valid_decisions = set(limits.get("valid_decisions", DEFAULT_VALID_DECISIONS))
         allow_decisions = set(limits.get("allow_decisions", DEFAULT_ALLOW_DECISIONS))
-        valid_decisions = (
-            set(limits["valid_decisions"]) if "valid_decisions" in limits else None
-        )
 
         allowed_steps = 0
         allowed_weight = 0.0
@@ -167,10 +226,11 @@ class DefaultSessionOutcome(SessionOutcome):
                     f"step {idx} ({step.id}) missing non-empty string 'decision'",
                     metrics,
                 )
-            if valid_decisions is not None and decision not in valid_decisions:
+            if decision not in valid_decisions:
                 return (
                     False,
-                    f"step {idx} ({step.id}) decision {decision!r} not in valid_decisions",
+                    f"step {idx} ({step.id}) unknown decision {decision!r} "
+                    f"(valid: {sorted(valid_decisions)})",
                     metrics,
                 )
 

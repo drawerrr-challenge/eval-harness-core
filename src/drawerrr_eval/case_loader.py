@@ -85,6 +85,7 @@ def load_sessions(
 ) -> tuple[list[SessionCase], Path, str]:
     session_file = find_session_file(cases_path)
     sessions: list[SessionCase] = []
+    seen_ids: set[str] = set()
     with session_file.open(encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
             stripped = line.strip()
@@ -100,7 +101,11 @@ def load_sessions(
                 raise CaseLoadError(f"Line {line_no}: invalid JSON: {e}") from e
             if not isinstance(obj, dict):
                 raise CaseLoadError(f"Line {line_no}: session entry must be a JSON object")
-            sessions.append(outcome.parse_session_object(obj, line_no))
+            session = outcome.parse_session_object(obj, line_no)
+            if session.id in seen_ids:
+                raise CaseLoadError(f"Line {line_no}: duplicate session id {session.id!r}")
+            seen_ids.add(session.id)
+            sessions.append(session)
     if not sessions:
         raise CaseLoadError(f"No sessions loaded from {session_file}")
     digest = sha256_file(session_file)
