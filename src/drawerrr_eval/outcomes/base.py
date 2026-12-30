@@ -132,6 +132,10 @@ class SessionOutcome(ABC):
         """Function or method name on Python session adapters."""
         return "on_step"
 
+    def stateless_adapter_callable_name(self) -> str | None:
+        """Optional v0.1.0 single-case callable name (takes JSON str, returns JSON str)."""
+        return None
+
     @abstractmethod
     def parse_session_object(self, obj: dict[str, Any], line_no: int) -> SessionCase:
         """Validate and normalize one session JSON object from JSONL."""

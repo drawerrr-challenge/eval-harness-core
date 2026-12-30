@@ -71,9 +71,18 @@ Strict isolation stays the default. For a controlled offline run that must reach
 
 ## Versioning
 
-Release tags on this repo (e.g. `v0.1.0`). Challenge repos should pin:
+Release tags on this repo (e.g. `v0.2.0`). Challenge repos should pin:
 
-`drawerrr-eval-core @ git+https://github.com/drawerrr-challenge/eval-harness-core@v0.1.0`
+`drawerrr-eval-core @ git+https://github.com/drawerrr-challenge/eval-harness-core@v0.2.0`
+
+### Changelog and compatibility
+
+- **v0.2.0**:
+  - Added optional multi-step session mode (`--sessions`, `--step-timeout`, `--session-timeout`), `SessionOutcome` plug-in interface, and stateless fallback so `v0.1.0` `--adapter` and `--command` (`{input}`/`{output}`) adapters run unchanged on session tracks.
+  - Added opt-in `--no-net-isolation` for local model servers and `run.net_isolation` in scorecards (plus confirmed `run.net_isolation_applied` in session scorecards).
+  - Fixed `@dataclass` adapter loading (`sys.modules` registration) and `--command` paths containing spaces.
+  - **Behaviour change (CLI exit code)**: `run` now exits with code `1` when any case or session ends in `crash`, `error`, or `timeout` (in `v0.1.0`, `run` exited `0`).
+  - **Compatibility**: all `v0.1.0` CLI flags, single-case `--adapter` and `--command` contracts, case input formats, scorecard fields (`run.net_isolation` is additive), and `Outcome` plug-in APIs are unchanged.
 
 ## Scoring rules for evaluators
 

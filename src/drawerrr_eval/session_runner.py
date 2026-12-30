@@ -550,6 +550,7 @@ def run_sessions(
         raise ValueError("Exactly one of adapter or command_template must be set")
 
     method_name = outcome.adapter_callable_name()
+    stateless_method = outcome.stateless_adapter_callable_name()
     if adapter is not None:
         cmd = [
             sys.executable,
@@ -560,9 +561,20 @@ def run_sessions(
             "--method",
             method_name,
         ]
+        if stateless_method:
+            cmd.extend(["--stateless-method", stateless_method])
     else:
         assert command_template is not None
-        cmd = shlex.split(command_template)
+        if "{input}" in command_template or "{output}" in command_template:
+            cmd = [
+                sys.executable,
+                "-m",
+                SESSION_WORKER_MODULE,
+                "--stateless-command",
+                command_template,
+            ]
+        else:
+            cmd = shlex.split(command_template)
 
     results: list[SessionResult] = []
     confirmed_flags: list[bool] = []

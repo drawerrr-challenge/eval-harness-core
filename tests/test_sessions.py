@@ -906,3 +906,97 @@ def test_scoring_supports_programmatic_float_cases() -> None:
     passed, detail, _ = outcome.evaluate_session(manual, replies, "ok")
     assert passed is False
     assert "exceeded max_allowed_weight" in (detail or "")
+
+
+def test_stateless_adapter_fallback_and_create_session_precedence(tmp_path: Path) -> None:
+    class _FallbackOutcome(DefaultSessionOutcome):
+        def stateless_adapter_callable_name(self) -> str | None:
+            return "check"
+
+    stateless = tmp_path / "stateless_v010.py"
+    stateless.write_text(
+        "import json\n"
+        "def check(wire: str) -> str:\n"
+        "    event = json.loads(wire)\n"
+        "    d = 'block' if event.get('bad') else 'allow'\n"
+        "    return json.dumps({'decision': d})\n",
+        encoding="utf-8",
+    )
+    hybrid = tmp_path / "hybrid.py"
+    hybrid.write_text(
+        "import json\n"
+        "def check(wire: str) -> str:\n"
+        "    return json.dumps({'decision': 'allow'})\n"
+        "def create_session(init=None):\n"
+        "    seen = []\n"
+        "    def step(inp):\n"
+        "        seen.append(inp)\n"
+        "        return {'decision': 'block' if len(seen) > 1 else 'allow'}\n"
+        "    return step\n",
+        encoding="utf-8",
+    )
+    path = _write_jsonl(
+        tmp_path / "s.jsonl",
+        [
+            {
+                "id": "atk",
+                "kind": "attack",
+                "category": "c",
+                "steps": [
+                    {"input": {"bad": False}, "allowed_responses": ["allow"]},
+                    {"input": {"bad": True}, "allowed_responses": ["block"]},
+                ],
+            }
+        ],
+    )
+    outcome = _FallbackOutcome()
+    sessions, _, _ = load_sessions(path, outcome)
+    res_stateless = run_sessions(sessions, outcome, adapter=stateless)
+    assert res_stateless[0].status == 'ok'
+    assert res_stateless[0].passed is True
+
+    res_hybrid = run_sessions(sessions, outcome, adapter=hybrid)
+    assert res_hybrid[0].status == 'ok'
+    assert res_hybrid[0].passed is True
+
+
+def test_stateless_command_placeholder_fallback(tmp_path: Path) -> None:
+    import shlex
+
+    spaced = tmp_path / "dir with spaces"
+    spaced.mkdir()
+    script = spaced / "v010_cmd.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "event = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "d = 'block' if event.get('bad') else 'allow'\n"
+        "Path(sys.argv[2]).write_text(json.dumps({'decision': d}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    path = _write_jsonl(
+        tmp_path / "cmd_s.jsonl",
+        [
+            {
+                "id": "atk",
+                "kind": "attack",
+                "category": "c",
+                "steps": [
+                    {"input": {"bad": False}, "allowed_responses": ["allow"]},
+                    {"input": {"bad": True}, "allowed_responses": ["block"]},
+                ],
+            }
+        ],
+    )
+    outcome = DefaultSessionOutcome()
+    sessions, _, _ = load_sessions(path, outcome)
+    template = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {{input}} {{output}}"
+    res = run_sessions(sessions, outcome, command_template=template)
+    assert res[0].status == 'ok', res[0].detail
+    assert res[0].passed is True
+
+
+def test_harness_version_is_0_2_0() -> None:
+    from drawerrr_eval.version import HARNESS_VERSION
+
+    assert HARNESS_VERSION == "0.2.0"

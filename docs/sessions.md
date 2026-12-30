@@ -48,8 +48,11 @@ In `--command` mode, the command starts once per session and speaks NDJSON (one 
 
 A Python adapter can either:
 
-- Define `create_session(init=None)` (or `create_session()`) returning a callable or an object with `on_step(step_input)` (or the outcome's callable name); or
-- Define a module-level `on_step(step_input)` directly (module globals persist within the session process and reset for the next session).
+- Define `create_session(init=None)` (or `create_session()`) returning a callable or an object with `on_step(step_input)` (or the outcome's callable name);
+- Define a module-level `on_step(step_input)` directly (module globals persist within the session process and reset for the next session); or
+- For outcomes that declare a `stateless_adapter_callable_name()` (such as `check` in `eval-prompt-injection`), keep a `v0.1.0` single-case callable unchanged — the worker falls back to it and serializes each step's `input` to a JSON string.
+
+Similarly, if `--command` contains `{input}` or `{output}` placeholders (the `v0.1.0` single-case command contract), the runner wraps it automatically and invokes it once per step inside the session's isolated process.
 
 See [`examples/budget_guard/adapter.py`](../examples/budget_guard/adapter.py).
 
