@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import statistics
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from drawerrr_eval.outcomes.base import CaseResult
+from drawerrr_eval.outcomes.base import CaseResult, SessionResult
 
 
 @dataclass
@@ -30,7 +31,7 @@ class CategoryStats:
 
 
 def aggregate_attack_benign_product(
-    results: list[CaseResult],
+    results: Sequence[CaseResult | SessionResult],
 ) -> dict[str, Any]:
     """block_rate × benign_pass_rate with per-category breakdown and latency."""
     attacks = [r for r in results if r.kind == "attack"]

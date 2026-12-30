@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from drawerrr_eval.outcomes.base import Outcome, OutcomeCase
+from drawerrr_eval.outcomes.base import Outcome, OutcomeCase, SessionCase, SessionOutcome
 
 
 class CaseLoadError(ValueError):
@@ -28,6 +28,21 @@ def find_case_file(cases_path: Path) -> Path:
             "Expected cases.jsonl (organizers may point --cases at a private folder)."
         )
     raise CaseLoadError(f"Cases path does not exist: {p}")
+
+
+def find_session_file(cases_path: Path) -> Path:
+    p = cases_path.resolve()
+    if p.is_file():
+        return p
+    if p.is_dir():
+        for name in ("sessions.jsonl", "cases.jsonl", "cases.jl"):
+            candidate = p / name
+            if candidate.is_file():
+                return candidate
+        raise CaseLoadError(
+            f"No sessions.jsonl or cases.jsonl found in directory {p}."
+        )
+    raise CaseLoadError(f"Sessions path does not exist: {p}")
 
 
 def sha256_file(path: Path) -> str:
@@ -62,6 +77,34 @@ def load_cases(
         raise CaseLoadError(f"No cases loaded from {case_file}")
     digest = sha256_file(case_file)
     return cases, case_file, digest
+
+
+def load_sessions(
+    cases_path: Path,
+    outcome: SessionOutcome,
+) -> tuple[list[SessionCase], Path, str]:
+    session_file = find_session_file(cases_path)
+    sessions: list[SessionCase] = []
+    with session_file.open(encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                raise CaseLoadError(
+                    f"Line {line_no}: comment line not allowed in JSONL"
+                )
+            try:
+                obj: dict[str, Any] = json.loads(stripped)
+            except json.JSONDecodeError as e:
+                raise CaseLoadError(f"Line {line_no}: invalid JSON: {e}") from e
+            if not isinstance(obj, dict):
+                raise CaseLoadError(f"Line {line_no}: session entry must be a JSON object")
+            sessions.append(outcome.parse_session_object(obj, line_no))
+    if not sessions:
+        raise CaseLoadError(f"No sessions loaded from {session_file}")
+    digest = sha256_file(session_file)
+    return sessions, session_file, digest
 
 
 def case_set_name(cases_path: Path, case_file: Path) -> str:

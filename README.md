@@ -44,6 +44,20 @@ python -m drawerrr_eval run --outcome dummy \
   --out results/scorecard.json
 ```
 
+## Session mode
+
+For stateful guards (cumulative budgets, multi-turn workflows, or frame-by-frame control loops), pass `--sessions` to `run`. Core runs one isolated subprocess per session, streams one step at a time over NDJSON, and enforces both `--step-timeout` and `--session-timeout`. Existing single-case runs are unchanged.
+
+```bash
+python -m drawerrr_eval run --sessions \
+  --outcome session \
+  --adapter examples/budget_guard/adapter.py \
+  --cases examples/budget_guard/sessions.jsonl \
+  --out results/budget_guard.json
+```
+
+See [docs/sessions.md](docs/sessions.md) for the JSONL schema, `--command` protocol, and `SessionOutcome` plug-in interface.
+
 ## Docker / no-network runs
 
 ```bash

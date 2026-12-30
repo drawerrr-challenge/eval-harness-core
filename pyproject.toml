@@ -19,6 +19,7 @@ dev = ["pytest>=8.0,<9"]
 
 [project.entry-points."drawerrr_eval.outcomes"]
 dummy = "drawerrr_eval.outcomes.dummy:DummyOutcome"
+session = "drawerrr_eval.outcomes.session:DefaultSessionOutcome"
 
 [tool.setuptools.packages.find]
 where = ["src"]

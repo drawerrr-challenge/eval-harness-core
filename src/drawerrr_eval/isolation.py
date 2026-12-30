@@ -120,14 +120,13 @@ def _prepend_unshare(cmd: Sequence[str]) -> list[str]:
     return [unshare, "--net", "--", *cmd]
 
 
-def run_isolated(
+def build_isolated_command(
     cmd: Sequence[str],
     *,
-    timeout: float,
     env: dict[str, str] | None = None,
-    cwd: str | None = None,
     no_net_isolation: bool = False,
-) -> subprocess.CompletedProcess[str]:
+) -> tuple[list[str], dict[str, str]]:
+    """Build command and environment with network isolation settings applied."""
     full_env = os.environ.copy()
     if env:
         full_env.update(env)
@@ -139,6 +138,20 @@ def run_isolated(
     else:
         full_env.setdefault("DRAWERRR_NO_NETWORK", "1")
         isolated_cmd = _prepend_unshare(cmd)
+    return isolated_cmd, full_env
+
+
+def run_isolated(
+    cmd: Sequence[str],
+    *,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    no_net_isolation: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    isolated_cmd, full_env = build_isolated_command(
+        cmd, env=env, no_net_isolation=no_net_isolation
+    )
     return subprocess.run(
         isolated_cmd,
         capture_output=True,
