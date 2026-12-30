@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from decimal import Decimal
 import json
 import os
 import selectors
@@ -14,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from drawerrr_eval.isolation import build_isolated_command
+from drawerrr_eval.isolation import build_isolated_command, process_net_isolated
 from drawerrr_eval.outcomes.base import (
     CaseRunStatus,
     SessionCase,
@@ -110,14 +111,194 @@ def _drain_stderr(proc: subprocess.Popen[bytes], stderr_buf: bytearray) -> str:
     return stderr_buf.decode("utf-8", errors="replace").strip()[:500]
 
 
+def _json_numbers(value: Any) -> Any:
+    """Keep adapter-visible numbers as JSON numbers, not Decimal objects."""
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {k: _json_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_numbers(v) for v in value]
+    return value
+
+
 def _step_wire_payload(
     step_index: int, step_input: Any, session_init: dict[str, Any] | None
 ) -> bytes:
     """Serialize only the public step input (never labels, ids, or weights)."""
-    msg: dict[str, Any] = {"step_index": step_index, "input": step_input}
+    msg: dict[str, Any] = {"step_index": step_index, "input": _json_numbers(step_input)}
     if step_index == 0 and session_init is not None:
-        msg["init"] = session_init
+        msg["init"] = _json_numbers(session_init)
     return (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _pump_stderr(proc: subprocess.Popen[bytes], stderr_buf: bytearray) -> None:
+    if proc.stderr is None:
+        return
+    fd = proc.stderr.fileno()
+    while len(stderr_buf) < STDERR_CAPTURE_MAX:
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            return
+        if not chunk:
+            return
+        stderr_buf.extend(chunk[: STDERR_CAPTURE_MAX - len(stderr_buf)])
+
+
+def _stdout_has_extra(
+    proc: subprocess.Popen[bytes], stdout_buf: bytearray, stderr_buf: bytearray
+) -> bool:
+    """True if stdout already holds bytes beyond the reply just consumed."""
+    if stdout_buf:
+        return True
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(fd, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                sel.register(proc.stderr.fileno(), selectors.EVENT_READ, "stderr")
+        events = sel.select(timeout=0)
+        for key, _ in events:
+            if key.data == "stderr":
+                _pump_stderr(proc, stderr_buf)
+            elif key.data == "stdout":
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    stdout_buf.extend(chunk)
+                    return True
+    finally:
+        sel.close()
+    return bool(stdout_buf)
+
+
+def _write_payload(
+    proc: subprocess.Popen[bytes],
+    payload: bytes,
+    stdout_buf: bytearray,
+    stderr_buf: bytearray,
+    deadline: float,
+) -> str:
+    """Write one step to stdin without blocking past deadline.
+
+    Returns "ok", "timeout", or "broken".
+    Drains stdout and stderr so a child that writes before reading cannot deadlock.
+    """
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    stdin_fd = proc.stdin.fileno()
+    stdout_fd = proc.stdout.fileno()
+    os.set_blocking(stdin_fd, False)
+    os.set_blocking(stdout_fd, False)
+    if proc.stderr is not None:
+        os.set_blocking(proc.stderr.fileno(), False)
+
+    view = memoryview(payload)
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+        sel.register(stdout_fd, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                sel.register(proc.stderr.fileno(), selectors.EVENT_READ, "stderr")
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout"
+            events = sel.select(timeout=remaining)
+            if not events:
+                return "timeout"
+            for key, _ in events:
+                if key.data == "stdout":
+                    try:
+                        chunk = os.read(stdout_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        stdout_buf.extend(chunk)
+                elif key.data == "stderr":
+                    _pump_stderr(proc, stderr_buf)
+                elif key.data == "stdin":
+                    try:
+                        n = os.write(stdin_fd, view)
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        return "broken"
+                    except OSError:
+                        return "broken"
+                    view = view[n:]
+        return "ok"
+    finally:
+        sel.close()
+
+
+def _wait_for_exit(
+    proc: subprocess.Popen[bytes],
+    stdout_buf: bytearray,
+    stderr_buf: bytearray,
+    deadline: float,
+) -> str:
+    """Wait for process exit, draining stdout/stderr. Returns "exited" or "timeout"."""
+    assert proc.stdout is not None
+    stdout_fd = proc.stdout.fileno()
+    os.set_blocking(stdout_fd, False)
+    if proc.stderr is not None:
+        os.set_blocking(proc.stderr.fileno(), False)
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(stdout_fd, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                sel.register(proc.stderr.fileno(), selectors.EVENT_READ, "stderr")
+        while proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout"
+            events = sel.select(timeout=min(remaining, 0.05))
+            for key, _ in events:
+                if key.data == "stdout":
+                    try:
+                        chunk = os.read(stdout_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        stdout_buf.extend(chunk)
+                elif key.data == "stderr":
+                    _pump_stderr(proc, stderr_buf)
+        # Collect any bytes written just before exit.
+        while True:
+            try:
+                chunk = os.read(stdout_fd, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            stdout_buf.extend(chunk)
+        _pump_stderr(proc, stderr_buf)
+        return "exited"
+    finally:
+        sel.close()
+
+
+def _reply_step_index(line: str) -> tuple[bool, Any]:
+    try:
+        parsed = json.loads(line)
+    except json.JSONDecodeError:
+        return False, None
+    if not isinstance(parsed, dict) or "step_index" not in parsed:
+        return False, None
+    value = parsed["step_index"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False, value
+    return True, value
 
 
 def _run_one_session(
@@ -127,10 +308,12 @@ def _run_one_session(
     step_timeout: float,
     session_timeout: float,
     no_net_isolation: bool,
-) -> tuple[CaseRunStatus, list[StepResult], str | None]:
+) -> tuple[CaseRunStatus, list[StepResult], str | None, bool]:
     isolated_cmd, full_env = build_isolated_command(
         cmd, no_net_isolation=no_net_isolation
     )
+    session_started = time.monotonic()
+    session_deadline = session_started + session_timeout
     try:
         proc = subprocess.Popen(
             isolated_cmd,
@@ -142,7 +325,14 @@ def _run_one_session(
             start_new_session=True,
         )
     except OSError as e:
-        return "error", [], f"failed to launch adapter: {e}"
+        return "error", [], f"failed to launch adapter: {e}", False
+
+    confirmed = False
+
+    def _confirm_isolation() -> None:
+        nonlocal confirmed
+        if not no_net_isolation and not confirmed:
+            confirmed = process_net_isolated(proc.pid)
 
     assert proc.stdin is not None
     assert proc.stdout is not None
@@ -151,32 +341,52 @@ def _run_one_session(
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     step_results: list[StepResult] = []
-    session_deadline = time.monotonic() + session_timeout
+
+    def _timeout_step(idx: int, step_id: str, reason: str, started: float) -> tuple[CaseRunStatus, list[StepResult], str | None, bool]:
+        _confirm_isolation()
+        _kill_process_group(proc)
+        step_results.append(
+            StepResult(
+                step_index=idx,
+                step_id=step_id,
+                status="timeout",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                detail=reason,
+            )
+        )
+        return "timeout", step_results, reason, confirmed
 
     try:
+        if time.monotonic() > session_deadline:
+            step = session.steps[0]
+            return _timeout_step(0, step.id, "session timeout", time.perf_counter())
+
         for idx, step in enumerate(session.steps):
+            if idx > 0 and _stdout_has_extra(proc, stdout_buf, stderr_buf):
+                detail = f"extra output before step {idx}"
+                step_results.append(
+                    StepResult(step_index=idx, step_id=step.id, status="error", detail=detail)
+                )
+                return "error", step_results, detail, confirmed
+
             remaining = session_deadline - time.monotonic()
             if remaining <= 0:
-                _kill_process_group(proc)
-                step_results.append(
-                    StepResult(
-                        step_index=idx,
-                        step_id=step.id,
-                        status="timeout",
-                        detail="session timeout",
-                    )
-                )
-                return "timeout", step_results, "session timeout"
+                return _timeout_step(idx, step.id, "session timeout", time.perf_counter())
 
-            eff_timeout = min(step_timeout, remaining)
-            is_session_bound = remaining <= step_timeout
+            step_started_mono = session_started if idx == 0 else time.monotonic()
+            step_deadline = step_started_mono + step_timeout
+            phase_deadline = min(session_deadline, step_deadline)
+            is_session_bound = session_deadline <= step_deadline
             payload = _step_wire_payload(idx, step.input, session.init)
             t_step = time.perf_counter()
 
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError):
+            write_status = _write_payload(
+                proc, payload, stdout_buf, stderr_buf, phase_deadline
+            )
+            if write_status == "timeout":
+                reason = "session timeout" if is_session_bound else "step timeout"
+                return _timeout_step(idx, step.id, reason, t_step)
+            if write_status == "broken":
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=1.0)
                 err = _drain_stderr(proc, stderr_buf)
@@ -193,16 +403,22 @@ def _run_one_session(
                         detail=detail,
                     )
                 )
-                return status, step_results, detail
+                return status, step_results, detail, confirmed
 
+            if time.monotonic() > phase_deadline:
+                reason = "session timeout" if is_session_bound else "step timeout"
+                return _timeout_step(idx, step.id, reason, t_step)
+
+            read_budget = phase_deadline - time.monotonic()
             line, timed_out, eof = _read_line_with_timeout(
-                proc, stdout_buf, stderr_buf, timeout=eff_timeout
+                proc, stdout_buf, stderr_buf, timeout=read_budget
             )
             step_ms = (time.perf_counter() - t_step) * 1000.0
 
-            if timed_out:
-                _kill_process_group(proc)
+            if timed_out or time.monotonic() > phase_deadline:
                 reason = "session timeout" if is_session_bound else "step timeout"
+                _confirm_isolation()
+                _kill_process_group(proc)
                 step_results.append(
                     StepResult(
                         step_index=idx,
@@ -212,7 +428,7 @@ def _run_one_session(
                         detail=reason,
                     )
                 )
-                return "timeout", step_results, reason
+                return "timeout", step_results, reason, confirmed
 
             if eof or line is None:
                 with contextlib.suppress(subprocess.TimeoutExpired):
@@ -229,7 +445,7 @@ def _run_one_session(
                             detail=detail,
                         )
                     )
-                    return "crash", step_results, detail
+                    return "crash", step_results, detail, confirmed
                 detail = err or "adapter exited early without output"
                 step_results.append(
                     StepResult(
@@ -240,7 +456,43 @@ def _run_one_session(
                         detail=detail,
                     )
                 )
-                return "error", step_results, detail
+                return "error", step_results, detail, confirmed
+
+            # A reply means the adapter is running, after unshare has set up its namespace.
+            _confirm_isolation()
+
+            identified, echoed = _reply_step_index(line)
+            if not identified or echoed != idx:
+                detail = (
+                    f"step {idx} reply must echo step_index {idx}"
+                    if not identified
+                    else f"step {idx} reply echoed step_index {echoed!r}"
+                )
+                step_results.append(
+                    StepResult(
+                        step_index=idx,
+                        step_id=step.id,
+                        status="error",
+                        output=line,
+                        latency_ms=step_ms,
+                        detail=detail,
+                    )
+                )
+                return "error", step_results, detail, confirmed
+
+            if _stdout_has_extra(proc, stdout_buf, stderr_buf):
+                detail = f"extra output after step {idx}"
+                step_results.append(
+                    StepResult(
+                        step_index=idx,
+                        step_id=step.id,
+                        status="error",
+                        output=line,
+                        latency_ms=step_ms,
+                        detail=detail,
+                    )
+                )
+                return "error", step_results, detail, confirmed
 
             step_results.append(
                 StepResult(
@@ -252,21 +504,26 @@ def _run_one_session(
                 )
             )
 
+        _confirm_isolation()
         with contextlib.suppress(OSError):
             proc.stdin.close()
 
-        wait_budget = max(0.1, min(2.0, session_deadline - time.monotonic()))
-        try:
-            proc.wait(timeout=wait_budget)
-        except subprocess.TimeoutExpired:
+        if _wait_for_exit(proc, stdout_buf, stderr_buf, session_deadline) == "timeout":
+            _confirm_isolation()
             _kill_process_group(proc)
-            return "timeout", step_results, "session shutdown timeout"
+            return "timeout", step_results, "session shutdown timeout", confirmed
+
+        if time.monotonic() > session_deadline:
+            return "timeout", step_results, "session timeout", confirmed
+
+        if stdout_buf:
+            return "error", step_results, "extra output after the last step", confirmed
 
         if proc.returncode != 0:
             err = _drain_stderr(proc, stderr_buf)
-            return "crash", step_results, err or f"exit code {proc.returncode}"
+            return "crash", step_results, err or f"exit code {proc.returncode}", confirmed
 
-        return "ok", step_results, None
+        return "ok", step_results, None, confirmed
     finally:
         with contextlib.suppress(OSError):
             proc.stdin.close()
@@ -287,6 +544,7 @@ def run_sessions(
     step_timeout: float = 10.0,
     session_timeout: float = 60.0,
     no_net_isolation: bool = False,
+    isolation_confirmed: list[bool] | None = None,
 ) -> list[SessionResult]:
     if (adapter is None) == (command_template is None):
         raise ValueError("Exactly one of adapter or command_template must be set")
@@ -307,15 +565,17 @@ def run_sessions(
         cmd = shlex.split(command_template)
 
     results: list[SessionResult] = []
+    confirmed_flags: list[bool] = []
     for session in sessions:
         t0 = time.perf_counter()
-        status, step_results, run_detail = _run_one_session(
+        status, step_results, run_detail, confirmed = _run_one_session(
             cmd,
             session,
             step_timeout=step_timeout,
             session_timeout=session_timeout,
             no_net_isolation=no_net_isolation,
         )
+        confirmed_flags.append(confirmed)
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         passed, eval_detail, metrics = outcome.evaluate_session(
@@ -336,4 +596,6 @@ def run_sessions(
                 metrics=metrics,
             )
         )
+    if isolation_confirmed is not None:
+        isolation_confirmed.append(bool(confirmed_flags) and all(confirmed_flags))
     return results

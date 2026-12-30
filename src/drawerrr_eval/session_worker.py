@@ -82,7 +82,15 @@ def main() -> int:
         if step_fn is None:
             step_fn = _resolve_step_fn(mod, args.method, msg.get("init"))
         result = step_fn(msg["input"])
-        sys.stdout.write(_format_output(result) + "\n")
+        text = _format_output(result)
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed["step_index"] = msg.get("step_index")
+            text = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        sys.stdout.write(text + "\n")
         sys.stdout.flush()
 
     return 0

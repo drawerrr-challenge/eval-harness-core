@@ -32,13 +32,7 @@ def _cmd_run_sessions(args: argparse.Namespace) -> int:
     session_timeout = args.session_timeout
 
     net_requested = not args.no_net_isolation
-    net_applied = net_requested and net_isolation_available()
-    if net_requested and not net_applied:
-        print(
-            "warning: network isolation was requested, but unshare --net is unavailable "
-            "on this host; outbound network is not blocked by the harness",
-            file=sys.stderr,
-        )
+    confirmed: list[bool] = []
 
     results = run_sessions(
         sessions,
@@ -48,7 +42,15 @@ def _cmd_run_sessions(args: argparse.Namespace) -> int:
         step_timeout=step_timeout,
         session_timeout=session_timeout,
         no_net_isolation=args.no_net_isolation,
+        isolation_confirmed=confirmed,
     )
+    net_applied = net_requested and bool(confirmed) and confirmed[0]
+    if net_requested and not net_applied:
+        print(
+            "warning: network isolation was requested, but it was not confirmed "
+            "for the adapter process; outbound network is not blocked by the harness",
+            file=sys.stderr,
+        )
 
     adapter_str = str(adapter_path) if adapter_path else None
     scorecard = build_session_scorecard(

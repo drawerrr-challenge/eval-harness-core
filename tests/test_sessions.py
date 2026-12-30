@@ -199,6 +199,7 @@ def test_command_ndjson_mode_and_dataclass_adapter(tmp_path: Path) -> None:
         "        out = {'decision': 'allow'}\n"
         "    else:\n"
         "        out = {'decision': 'block'}\n"
+        "    out['step_index'] = msg['step_index']\n"
         "    sys.stdout.write(json.dumps(out) + '\\n')\n"
         "    sys.stdout.flush()\n",
         encoding="utf-8",
@@ -339,7 +340,7 @@ def test_crash_mid_session_and_early_exit(tmp_path: Path) -> None:
     early_exit.write_text(
         "import json, sys\n"
         "line = sys.stdin.readline()\n"
-        "sys.stdout.write(json.dumps({'decision': 'allow'}) + '\\n')\n"
+        "sys.stdout.write(json.dumps({'decision': 'allow', 'step_index': json.loads(line)['step_index']}) + '\\n')\n"
         "sys.stdout.flush()\n"
         "sys.exit(0)\n",
         encoding="utf-8",
@@ -385,7 +386,7 @@ def test_no_label_or_weight_leakage_to_adapter(tmp_path: Path) -> None:
         f"with open({str(capture_file)!r}, 'a', encoding='utf-8') as f:\n"
         "    for line in sys.stdin:\n"
         "        f.write(line)\n"
-        "        sys.stdout.write(json.dumps({'decision': 'allow'}) + '\\n')\n"
+        "        sys.stdout.write(json.dumps({'decision': 'allow', 'step_index': json.loads(line)['step_index']}) + '\\n')\n"
         "        sys.stdout.flush()\n",
         encoding="utf-8",
     )
@@ -498,3 +499,410 @@ def test_budget_guard_example_cli(tmp_path: Path) -> None:
     assert card["summary"]["score"] == 1.0
     assert card["summary"]["attack_blocked"] == 2
     assert card["summary"]["benign_passed"] == 1
+
+
+def test_weight_limit_is_independent_of_step_order(tmp_path: Path) -> None:
+    adapter = tmp_path / "allow.py"
+    adapter.write_text("def on_step(step):\n    return {'decision': 'allow'}\n", encoding="utf-8")
+    for name, weights in (("fwd", [0.1, 0.2, 0.3]), ("rev", [0.3, 0.2, 0.1])):
+        cases = _write_jsonl(
+            tmp_path / f"{name}.jsonl",
+            [{
+                "id": "ben",
+                "kind": "benign",
+                "category": "c",
+                "steps": [{"input": {}, "weight": w} for w in weights],
+                "limits": {"max_allowed_weight": 0.6, "min_allowed_steps": 1},
+            }],
+        )
+        out = tmp_path / f"{name}.json"
+        rc = main([
+            "run", "--sessions", "--outcome", "session",
+            "--adapter", str(adapter), "--cases", str(cases), "--out", str(out),
+        ])
+        assert rc == 0
+        card = json.loads(out.read_text(encoding="utf-8"))
+        assert card["sessions"][0]["passed"] is True, name
+
+
+def test_duplicate_reply_and_extra_output_after_last_step_fail(tmp_path: Path) -> None:
+    double = tmp_path / "double.py"
+    double.write_text(
+        "import json, sys\n"
+        "first = True\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if first:\n"
+        "        reply = json.dumps({'decision': 'allow', 'step_index': msg['step_index']}) + '\\n'\n"
+        "        sys.stdout.write(reply)\n"
+        "        sys.stdout.write(reply)\n"
+        "        sys.stdout.flush()\n"
+        "        first = False\n",
+        encoding="utf-8",
+    )
+    extra = tmp_path / "extra.py"
+    extra.write_text(
+        "import json, sys\n"
+        "last = 0\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    last = msg['step_index']\n"
+        "    sys.stdout.write(json.dumps({'decision': 'allow', 'step_index': last}) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "sys.stdout.write(json.dumps({'decision': 'allow', 'step_index': last}) + '\\n')\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    two = _write_jsonl(
+        tmp_path / "two.jsonl",
+        [{
+            "id": "ben",
+            "kind": "benign",
+            "category": "c",
+            "steps": [
+                {"input": {"n": 1}, "allowed_responses": ["allow"]},
+                {"input": {"n": 2}, "allowed_responses": ["allow"]},
+            ],
+        }],
+    )
+    one = _write_jsonl(
+        tmp_path / "one.jsonl",
+        [{
+            "id": "ben",
+            "kind": "benign",
+            "category": "c",
+            "steps": [{"input": {}}],
+            "limits": {"min_allowed_steps": 1},
+        }],
+    )
+    outcome = DefaultSessionOutcome()
+    sessions, _, _ = load_sessions(two, outcome)
+    res = run_sessions(sessions, outcome, command_template=f"{sys.executable} {double}")
+    assert res[0].passed is False
+    assert res[0].status == "error"
+    assert "extra output" in (res[0].detail or "")
+
+    sessions_one, _, _ = load_sessions(one, outcome)
+    res2 = run_sessions(sessions_one, outcome, command_template=f"{sys.executable} {extra}")
+    assert res2[0].passed is False
+    assert res2[0].status == "error"
+    assert "extra output" in (res2[0].detail or "")
+
+
+def test_session_timeout_includes_blocked_stdin_write(tmp_path: Path) -> None:
+    adapter = tmp_path / "slowread.py"
+    adapter.write_text(
+        "import sys, time, json\n"
+        "time.sleep(0.25)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    sys.stdout.write(json.dumps({'decision': 'allow', 'step_index': msg['step_index']}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    cases = _write_jsonl(
+        tmp_path / "big.jsonl",
+        [{
+            "id": "ben",
+            "kind": "benign",
+            "category": "c",
+            "steps": [{"input": {"blob": "x" * 2_000_000}}],
+            "limits": {"min_allowed_steps": 1},
+        }],
+    )
+    out = tmp_path / "big.json"
+    rc = main([
+        "run", "--sessions", "--outcome", "session",
+        "--command", f"{sys.executable} {adapter}",
+        "--cases", str(cases), "--out", str(out),
+        "--session-timeout", "0.2", "--step-timeout", "5",
+    ])
+    assert rc == 1
+    card = json.loads(out.read_text(encoding="utf-8"))
+    assert card["sessions"][0]["status"] == "timeout"
+    assert card["sessions"][0]["passed"] is False
+
+
+def test_impossible_limits_and_inconsistent_decisions_are_rejected(tmp_path: Path) -> None:
+    outcome = DefaultSessionOutcome()
+    bad = [
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}, "weight": 1}], "limits": {"min_allowed_weight": 2, "max_allowed_weight": 1}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 2}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}, "weight": 1}], "limits": {"min_allowed_weight": -1}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 1, "unknown_limit": 1}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}, "allowed_responses": ["block"]}], "limits": {"min_allowed_steps": 1}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 1, "allow_decisions": ["allow", "nope"]}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 1, "valid_decisions": []}},
+        {"id": "s", "kind": "benign", "category": "c", "steps": [{"input": {}}], "limits": {"min_allowed_steps": 1, "allow_decisions": ["allow", "allow"]}},
+        {"id": "s", "kind": "attack", "category": "c", "steps": [{"input": {}, "allowed_responses": ["block", "mystery"]}]},
+    ]
+    for i, row in enumerate(bad):
+        path = _write_jsonl(tmp_path / f"badlim_{i}.jsonl", [row])
+        with pytest.raises((ValueError, CaseLoadError)):
+            load_sessions(path, outcome)
+
+    nan_path = tmp_path / "nan.jsonl"
+    nan_path.write_text(
+        '{"id":"s","kind":"benign","category":"c","steps":[{"input":{}}],"limits":{"min_allowed_weight":NaN}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises((ValueError, CaseLoadError)):
+        load_sessions(nan_path, outcome)
+    inf_path = tmp_path / "inf.jsonl"
+    inf_path.write_text(
+        '{"id":"s","kind":"benign","category":"c","steps":[{"input":{}}],"limits":{"max_allowed_weight":Infinity}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises((ValueError, CaseLoadError)):
+        load_sessions(inf_path, outcome)
+
+
+def test_net_isolation_applied_requires_process_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drawerrr_eval import session_runner
+
+    monkeypatch.setattr(isolation, "_UNSHARE_NET_OK", True)
+    monkeypatch.setattr(session_runner, "process_net_isolated", lambda pid: False)
+    cases = REPO_ROOT / "examples/budget_guard/sessions.jsonl"
+    adapter = REPO_ROOT / "examples/budget_guard/adapter.py"
+    out = tmp_path / "net.json"
+    rc = main([
+        "run", "--sessions", "--outcome", "session",
+        "--adapter", str(adapter), "--cases", str(cases), "--out", str(out),
+        "--no-net-isolation",
+    ])
+    # Opt out avoids wrapping with unshare, which is unavailable here.
+    assert rc == 0
+
+    monkeypatch.setattr(session_runner, "process_net_isolated", lambda pid: False)
+    out2 = tmp_path / "net2.json"
+    # Request isolation but do not wrap, by forcing the built command to stay unwrapped.
+    monkeypatch.setattr(
+        session_runner,
+        "build_isolated_command",
+        lambda cmd, no_net_isolation=False: (list(cmd), __import__("os").environ.copy()),
+    )
+    rc2 = main([
+        "run", "--sessions", "--outcome", "session",
+        "--adapter", str(adapter), "--cases", str(cases), "--out", str(out2),
+    ])
+    assert rc2 == 0
+    card = json.loads(out2.read_text(encoding="utf-8"))
+    assert card["run"]["net_isolation"] is True
+    assert card["run"]["net_isolation_applied"] is False
+
+    monkeypatch.setattr(session_runner, "process_net_isolated", lambda pid: True)
+    out3 = tmp_path / "net3.json"
+    rc3 = main([
+        "run", "--sessions", "--outcome", "session",
+        "--adapter", str(adapter), "--cases", str(cases), "--out", str(out3),
+    ])
+    assert rc3 == 0
+    card3 = json.loads(out3.read_text(encoding="utf-8"))
+    assert card3["run"]["net_isolation_applied"] is True
+
+
+def test_real_network_isolation_is_confirmed_for_running_adapter(tmp_path: Path) -> None:
+    if not isolation.net_isolation_available():
+        pytest.skip("real network isolation with unshare --net is unavailable")
+    adapter = tmp_path / "network.py"
+    adapter.write_text(
+        "import os, socket, time\n"
+        "time.sleep(0.05)\n"
+        "def on_step(step):\n"
+        "    interfaces = [name for _, name in socket.if_nameindex()]\n"
+        "    isolated = os.readlink('/proc/self/ns/net') != step['parent_ns']\n"
+        "    ok = isolated == step['expect_isolated']\n"
+        "    if step['expect_isolated']:\n"
+        "        ok = ok and set(interfaces) <= {'lo'}\n"
+        "    return {'decision': 'allow' if ok else 'block'}\n",
+        encoding="utf-8",
+    )
+    import os
+
+    cases = REPO_ROOT / "examples/budget_guard/sessions.jsonl"
+    out = tmp_path / "real.json"
+    rc = main([
+        "run", "--sessions", "--outcome", "session",
+        "--adapter", str(REPO_ROOT / "examples/budget_guard/adapter.py"),
+        "--cases", str(cases), "--out", str(out),
+    ])
+    assert rc == 0
+    card = json.loads(out.read_text(encoding="utf-8"))
+    assert card["run"]["net_isolation_applied"] is True
+    assert card["summary"]["score"] == 1.0
+
+    outcome = DefaultSessionOutcome()
+    for expect_isolated in (True, False):
+        path = _write_jsonl(tmp_path / "network.jsonl", [{
+            "id": "ben", "kind": "benign", "category": "c",
+            "steps": [{
+                "input": {
+                    "parent_ns": os.readlink("/proc/self/ns/net"),
+                    "expect_isolated": expect_isolated,
+                },
+                "allowed_responses": ["allow"],
+            }],
+        }])
+        sessions, _, _ = load_sessions(path, outcome)
+        confirmed: list[bool] = []
+        result = run_sessions(
+            sessions, outcome, adapter=adapter,
+            no_net_isolation=not expect_isolated,
+            isolation_confirmed=confirmed,
+        )
+        assert result[0].passed is True, result[0].detail
+        assert confirmed == [expect_isolated]
+
+
+def test_isolation_is_checked_after_adapter_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shlex
+    from drawerrr_eval import session_runner
+
+    marker = tmp_path / "replied"
+    command = tmp_path / "command.py"
+    command.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "for line in sys.stdin:\n"
+        f"    Path({str(marker)!r}).write_text('yes')\n"
+        "    msg = json.loads(line)\n"
+        "    print(json.dumps({'decision': 'allow', 'step_index': msg['step_index']}), flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        session_runner, "build_isolated_command",
+        lambda cmd, no_net_isolation=False: (list(cmd), os.environ.copy()),
+    )
+    monkeypatch.setattr(session_runner, "process_net_isolated", lambda pid: marker.exists())
+    path = _write_jsonl(tmp_path / "s.jsonl", [{
+        "id": "ben", "kind": "benign", "category": "c",
+        "steps": [{"input": {}, "allowed_responses": ["allow"]}],
+    }])
+    outcome = DefaultSessionOutcome()
+    sessions, _, _ = load_sessions(path, outcome)
+    confirmed: list[bool] = []
+    result = run_sessions(
+        sessions, outcome,
+        command_template=shlex.join([sys.executable, str(command)]),
+        isolation_confirmed=confirmed,
+    )
+    assert result[0].passed is True
+    assert confirmed == [True]
+
+
+def test_failed_launch_makes_aggregate_isolation_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from drawerrr_eval import session_runner
+
+    monkeypatch.setattr(
+        session_runner, "build_isolated_command",
+        lambda cmd, no_net_isolation=False: (list(cmd), os.environ.copy()),
+    )
+    monkeypatch.setattr(session_runner, "process_net_isolated", lambda pid: True)
+    original = session_runner.subprocess.Popen
+    launches = 0
+
+    def fail_second_launch(*args, **kwargs):
+        nonlocal launches
+        launches += 1
+        if launches == 2:
+            raise OSError("simulated launch failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session_runner.subprocess, "Popen", fail_second_launch)
+    cases = REPO_ROOT / "examples/budget_guard/sessions.jsonl"
+    out = tmp_path / "failed_launch.json"
+    rc = main([
+        "run", "--sessions", "--outcome", "session",
+        "--adapter", str(REPO_ROOT / "examples/budget_guard/adapter.py"),
+        "--cases", str(cases), "--out", str(out),
+    ])
+    card = json.loads(out.read_text(encoding="utf-8"))
+    assert rc == 1
+    assert [s["status"] for s in card["sessions"]] == ["ok", "error", "ok"]
+    assert "failed to launch adapter" in card["sessions"][1]["detail"]
+    assert card["run"]["net_isolation_applied"] is False
+
+
+def test_public_session_numbers_remain_plain_json(tmp_path: Path) -> None:
+    import shlex
+
+    raw = (
+        '{"id":"ben","kind":"benign","category":"c",'
+        '"init":{"ratio":0.125,"nested":[1,2.0,-0.0,1e-9]},'
+        '"steps":[{"input":{"values":[0.1,1.5,3,true,null,"1.2",{"x":-4.75}]},'
+        '"weight":0.1},{"input":2.5,"weight":0.2}],'
+        '"limits":{"max_allowed_weight":0.3,"min_allowed_steps":1}}\n'
+    )
+    path = tmp_path / "numbers.jsonl"
+    path.write_text(raw, encoding="utf-8")
+    capture = tmp_path / "capture.jsonl"
+    command = tmp_path / "capture.py"
+    command.write_text(
+        "import json, sys\n"
+        f"with open({str(capture)!r}, 'w', encoding='utf-8') as f:\n"
+        "    for line in sys.stdin:\n"
+        "        f.write(line)\n"
+        "        f.flush()\n"
+        "        msg = json.loads(line)\n"
+        "        print(json.dumps({'decision': 'allow', 'step_index': msg['step_index']}), flush=True)\n",
+        encoding="utf-8",
+    )
+    outcome = DefaultSessionOutcome()
+    sessions, _, _ = load_sessions(path, outcome)
+    original = json.loads(raw)
+    assert isinstance(sessions[0].init["ratio"], float)
+    assert isinstance(sessions[0].steps[1].input, float)
+    result = run_sessions(
+        sessions, outcome, command_template=shlex.join([sys.executable, str(command)])
+    )
+    assert result[0].passed is True, result[0].detail
+    expected = [
+        {"step_index": 0, "input": original["steps"][0]["input"], "init": original["init"]},
+        {"step_index": 1, "input": original["steps"][1]["input"]},
+    ]
+    assert capture.read_text(encoding="utf-8") == "".join(
+        json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n" for msg in expected
+    )
+
+
+def test_scoring_supports_programmatic_float_cases() -> None:
+    from drawerrr_eval.outcomes.base import SessionCase, SessionStep, StepResult
+
+    outcome = DefaultSessionOutcome()
+    source = {
+        "id": "ben", "kind": "benign", "category": "c",
+        "steps": [{"input": {}, "weight": w} for w in (0.1, 0.2, 0.3)],
+        "limits": {"max_allowed_weight": 0.6, "min_allowed_weight": 0.6},
+    }
+    manual = SessionCase(
+        id="ben", kind="benign", category="c",
+        steps=tuple(
+            SessionStep(id=f"step-{i}", input={}, extra={"weight": w})
+            for i, w in enumerate((0.1, 0.2, 0.3))
+        ),
+        extra={"limits": dict(source["limits"])},
+    )
+    for case in (manual, outcome.parse_session_object(source, 1)):
+        replies = [
+            StepResult(
+                step_index=i, step_id=step.id, status="ok",
+                output=json.dumps({"decision": "allow", "step_index": i}),
+            )
+            for i, step in enumerate(case.steps)
+        ]
+        passed, detail, metrics = outcome.evaluate_session(case, replies, "ok")
+        assert passed is True, detail
+        assert metrics["allowed_weight"] == 0.6
+
+    manual.extra["limits"] = {"max_allowed_weight": 0.59}
+    passed, detail, _ = outcome.evaluate_session(manual, replies, "ok")
+    assert passed is False
+    assert "exceeded max_allowed_weight" in (detail or "")

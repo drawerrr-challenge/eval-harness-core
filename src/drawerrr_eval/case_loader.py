@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,20 @@ def load_sessions(
                 raise CaseLoadError(f"Line {line_no}: invalid JSON: {e}") from e
             if not isinstance(obj, dict):
                 raise CaseLoadError(f"Line {line_no}: session entry must be a JSON object")
+            from drawerrr_eval.outcomes.session import DefaultSessionOutcome
+
+            if isinstance(outcome, DefaultSessionOutcome):
+                exact = json.loads(stripped, parse_float=Decimal, parse_constant=float)
+                steps = obj.get("steps")
+                if isinstance(steps, list):
+                    for step, exact_step in zip(steps, exact["steps"]):
+                        if isinstance(step, dict) and isinstance(step.get("weight"), float):
+                            step["weight"] = exact_step["weight"]
+                limits = obj.get("limits")
+                if isinstance(limits, dict):
+                    for key in ("max_allowed_weight", "min_allowed_weight"):
+                        if isinstance(limits.get(key), float):
+                            limits[key] = exact["limits"][key]
             session = outcome.parse_session_object(obj, line_no)
             if session.id in seen_ids:
                 raise CaseLoadError(f"Line {line_no}: duplicate session id {session.id!r}")

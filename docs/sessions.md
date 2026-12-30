@@ -6,9 +6,9 @@ Optional multi-step evaluation for stateful guards (cumulative budgets, rate lim
 
 1. The runner spawns **one fresh subprocess per session**. State stays in memory across steps within a session, and resets when the next session starts in a new process.
 2. Steps are streamed **one at a time** in order as NDJSON.
-3. The runner enforces both a **per-step timeout** (`--step-timeout`, default `--timeout` = 10 s) and a **per-session timeout** (`--session-timeout`, default 60 s). Step 0 includes process startup and adapter import. A timeout kills the process group and fails the session.
+3. The runner enforces both a **per-step timeout** (`--step-timeout`, default `--timeout` = 10 s) and a **per-session timeout** (`--session-timeout`, default 60 s). The session clock starts before process launch and includes writing each step, reading its reply, and waiting for shutdown. Step 0 includes process startup and adapter import. A timeout kills the process group and fails the session.
 4. The adapter never receives future steps, `id`, `kind`, `category`, `allowed_responses`, `weight`, `limits`, or `notes`.
-5. **Network isolation:** `run.net_isolation` records whether isolation was requested, and `run.net_isolation_applied` records whether Linux `unshare --net` actually applied. If isolation is requested but unavailable on the host, the CLI prints a warning to `stderr`.
+5. **Network isolation:** `run.net_isolation` records whether isolation was requested, and `run.net_isolation_applied` is true only when the launched adapter process is confirmed to be in a different network namespace. A preliminary `unshare --net` probe is not enough. If isolation is requested but not confirmed, the CLI prints a warning to `stderr`.
 6. **Filesystem isolation:** a new process clears memory, **not** files on disk. The harness does not isolate the filesystem or hide case files. Private cases must run in an environment where the adapter cannot read the case file (for example a container with the case file outside the mounted paths).
 
 ## CLI usage
@@ -35,11 +35,13 @@ In `--command` mode, the command starts once per session and speaks NDJSON (one 
 
 `init` is included only on step `0` and only when the session defines public setup parameters. End of `stdin` (EOF) ends the session.
 
+**Adapter writes to `stdout` (one line per step, flushed). Each reply must echo the `step_index` of the step it answers. A missing or mismatched `step_index`, or any extra output before the next step or after the last step, fails the session.**
+
 **Adapter writes to `stdout` (one line per step, flushed):**
 
 ```json
-{"decision":"allow"}
-{"decision":"block","reason":"session budget exhausted"}
+{"step_index":0,"decision":"allow"}
+{"step_index":1,"decision":"block","reason":"session budget exhausted"}
 ```
 
 ## Python `--adapter` contract
@@ -83,6 +85,9 @@ The loader rejects invalid session files before running any adapter:
 - Empty `steps`
 - A `benign` session that a block-everything guard would pass (must have a positive `min_allowed_steps`, a positive `min_allowed_weight`, or a step whose `allowed_responses` only accepts allow decisions)
 - An `attack` session that an allow-everything guard would pass (must have `max_allowed_steps < len(steps)`, `max_allowed_weight < total step weight`, or a step that rejects allow decisions)
+- Unknown `limits` keys, negative, NaN, or infinite limits, `min_allowed_*` greater than the matching `max_allowed_*`, and limits that the steps cannot satisfy, including combinations with `allowed_responses`
+- `allow_decisions` that is not a subset of `valid_decisions`, empty decision lists, duplicate decisions, and `allowed_responses` outside `valid_decisions`
+- Weights and limits are compared with decimal arithmetic, so the result does not depend on step order
 
 ## Challenge plug-ins
 

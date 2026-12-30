@@ -166,3 +166,12 @@ def run_isolated(
         cwd=cwd,
         check=False,
     )
+
+def process_net_isolated(pid: int) -> bool:
+    """Return True only if pid is in a different network namespace than this process."""
+    try:
+        child = os.readlink(f"/proc/{pid}/ns/net")
+        parent = os.readlink("/proc/self/ns/net")
+    except OSError:
+        return False
+    return child != parent
